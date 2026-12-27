@@ -1,0 +1,8 @@
+/target/
+tools/llvm-dlltool.exe
+*.log
+stderr.txt
+stdout.txt
+*.part
+.DS_Store
+Thumbs.db
