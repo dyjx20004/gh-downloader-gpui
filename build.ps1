@@ -17,12 +17,15 @@ cargo rustc --release -- -C "linker=$tc\gcc-ld\ld.lld.exe" -C linker-flavor=ld
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $exe = "$proj\target\release\gh-downloader-gpui.exe"
+$manifest = "$proj\app.manifest"
 $ico = "$proj\assets\app.ico"
-if (Test-Path $ico) {
-    python "$proj\tools\embed_manifest.py" "$exe" "$proj\app.manifest" "$ico"
-} else {
-    python "$proj\tools\embed_manifest.py" "$exe" "$proj\app.manifest"
+if (!(Test-Path $manifest)) {
+    throw "Missing manifest file: $manifest"
 }
+if (!(Test-Path $ico)) {
+    throw "Missing icon file: $ico (refusing to build release exe without app icon)"
+}
+python "$proj\tools\embed_manifest.py" "$exe" "$manifest" "$ico"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
