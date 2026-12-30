@@ -556,7 +556,7 @@ impl Element for TextElement {
 
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
-            (input.placeholder.clone(), rgb(0x64748b).into())
+            (input.placeholder.clone(), rgb(0x8aa0bc).into())
         } else {
             (content, style.color)
         };

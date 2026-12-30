@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, relative, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ScrollHandle, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, fill, img, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use gpui_platform_windows::WindowsPlatform;
 
@@ -43,8 +44,38 @@ enum DownloadState {
     Failed(String),
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+const SCROLLBAR_MARGIN: f32 = 8.0;
+const SCROLLBAR_MIN_THUMB: f32 = 36.0;
+const SCROLLBAR_WIDTH: f32 = 8.0;
+const SCROLLBAR_HIT_WIDTH: f32 = 16.0;
+const SCROLL_FADE_HEIGHT: f32 = 22.0;
+
+/// Compute `(thumb_top, thumb_height)` relative to the track when content overflows.
+fn scrollbar_metrics(
+    track_h: f32,
+    viewport_h: f32,
+    max_scroll: f32,
+    scroll_y: f32,
+) -> Option<(f32, f32)> {
+    if max_scroll <= 0.5 || viewport_h <= 1.0 || track_h <= 1.0 {
+        return None;
+    }
+    let content_h = viewport_h + max_scroll;
+    let thumb_h = (track_h * (viewport_h / content_h))
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(track_h);
+    let travel = (track_h - thumb_h).max(0.0);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    Some((travel * ratio, thumb_h))
+}
+
 struct GhDownloaderApp {
     focus_handle: FocusHandle,
+    app_icon: Arc<Image>,
+    scroll_handle: ScrollHandle,
+    scrollbar_drag: Option<(f32, f32)>,
+    scrollbar_hovered: bool,
     mirrors: Vec<MirrorNode>,
     selected_mirror_id: usize,
     next_mirror_id: usize,
@@ -107,6 +138,10 @@ impl GhDownloaderApp {
 
         Self {
             focus_handle: cx.focus_handle(),
+            app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
+            scroll_handle: ScrollHandle::new(),
+            scrollbar_drag: None,
+            scrollbar_hovered: false,
             mirrors,
             selected_mirror_id: 1,
             next_mirror_id,
@@ -497,7 +532,7 @@ impl GhDownloaderApp {
         let is_testing = matches!(mirror.status, SpeedStatus::Testing);
 
         let (badge_text, badge_bg, badge_fg) = match &mirror.status {
-            SpeedStatus::Idle => ("未测速".to_string(), rgb(0x1e293b), rgb(0x94a3b8)),
+            SpeedStatus::Idle => ("未测速".to_string(), rgb(0x1e293b), rgb(0xcbd5e1)),
             SpeedStatus::Testing => ("测速中...".to_string(), rgb(0x422006), rgb(0xfbbf24)),
             SpeedStatus::Ok {
                 elapsed_ms,
@@ -531,12 +566,12 @@ impl GhDownloaderApp {
             .px(px(14.0))
             .py(px(10.0))
             .rounded(px(10.0))
-            .bg(if selected { rgb(0x13223b) } else { rgb(0x111827) })
+            .bg(if selected { rgb(0x13274a) } else { rgb(0x121c30) })
             .border_1()
-            .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x1f2937) })
+            .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x1d2b44) })
             .cursor_pointer()
             .hover(|s| {
-                s.bg(if selected { rgb(0x172947) } else { rgb(0x172033) })
+                s.bg(if selected { rgb(0x17315e) } else { rgb(0x18253e) })
                     .border_color(if selected { rgb(0x60a5fa) } else { rgb(0x334155) })
             })
             .on_mouse_down(
@@ -663,7 +698,7 @@ impl GhDownloaderApp {
         match &self.download_state {
             DownloadState::Idle => div()
                 .text_size(px(12.5))
-                .text_color(rgb(0x64748b))
+                .text_color(rgb(0x94a3b8))
                 .child("点击「下载」后将弹出系统保存位置窗口，支持实时显示进度与下载速度。"),
             DownloadState::PickingPath => div()
                 .text_size(px(13.0))
@@ -838,6 +873,163 @@ impl GhDownloaderApp {
                 .child(format!("下载失败：{err}")),
         }
     }
+
+    fn render_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll_handle = self.scroll_handle.clone();
+        let hovered = self.scrollbar_hovered;
+        let dragging = self.scrollbar_drag.is_some();
+
+        div()
+            .id("main-scrollbar")
+            .absolute()
+            .top(px(SCROLLBAR_MARGIN))
+            .bottom(px(SCROLLBAR_MARGIN))
+            .right(px(2.0))
+            .w(px(SCROLLBAR_HIT_WIDTH))
+            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
+                if this.scrollbar_hovered != *is_hovered {
+                    this.scrollbar_hovered = *is_hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let bounds = this.scroll_handle.bounds();
+                    let viewport_h = f32::from(bounds.size.height);
+                    let max_scroll = f32::from(this.scroll_handle.max_offset().y);
+                    let current_scroll = (-f32::from(this.scroll_handle.offset().y))
+                        .clamp(0.0, max_scroll.max(0.0));
+                    let track_h = (viewport_h - SCROLLBAR_MARGIN * 2.0).max(0.0);
+
+                    let Some((thumb_top, thumb_h)) =
+                        scrollbar_metrics(track_h, viewport_h, max_scroll, current_scroll)
+                    else {
+                        return;
+                    };
+
+                    cx.stop_propagation();
+                    let click_y = f32::from(event.position.y);
+                    let local_y = click_y - f32::from(bounds.origin.y) - SCROLLBAR_MARGIN;
+                    let on_thumb = local_y >= thumb_top && local_y <= thumb_top + thumb_h;
+
+                    let start_scroll = if on_thumb {
+                        current_scroll
+                    } else {
+                        let travel = (track_h - thumb_h).max(1.0);
+                        let target_top = (local_y - thumb_h * 0.5).clamp(0.0, travel);
+                        let next_scroll = (target_top / travel * max_scroll).clamp(0.0, max_scroll);
+                        this.scroll_handle.set_offset(point(px(0.0), px(-next_scroll)));
+                        next_scroll
+                    };
+
+                    this.scrollbar_drag = Some((click_y, start_scroll));
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let viewport_h = f32::from(scroll_handle.bounds().size.height);
+                        let max_scroll = f32::from(scroll_handle.max_offset().y);
+                        let current_scroll = (-f32::from(scroll_handle.offset().y))
+                            .clamp(0.0, max_scroll.max(0.0));
+                        let track_h = f32::from(bounds.size.height);
+
+                        let Some((thumb_top, thumb_h)) =
+                            scrollbar_metrics(track_h, viewport_h, max_scroll, current_scroll)
+                        else {
+                            return;
+                        };
+
+                        let bar_w = if dragging || hovered {
+                            SCROLLBAR_WIDTH + 1.5
+                        } else {
+                            SCROLLBAR_WIDTH
+                        };
+                        let bar_x = bounds.right() - px(bar_w + 2.0);
+                        let track_bounds = Bounds::new(
+                            point(bar_x, bounds.origin.y),
+                            size(px(bar_w), bounds.size.height),
+                        );
+                        let track_color = if dragging || hovered {
+                            rgba(0xffffff26)
+                        } else {
+                            rgba(0xffffff16)
+                        };
+                        window.paint_quad(
+                            fill(track_bounds, track_color).corner_radii(px(bar_w * 0.5)),
+                        );
+
+                        let thumb_bounds = Bounds::new(
+                            point(bar_x, bounds.origin.y + px(thumb_top)),
+                            size(px(bar_w), px(thumb_h)),
+                        );
+                        let thumb_color = if dragging {
+                            rgba(0x60a5faff)
+                        } else if hovered {
+                            rgba(0xcbd5e1e0)
+                        } else {
+                            rgba(0x94a3b8b0)
+                        };
+                        window.paint_quad(
+                            fill(thumb_bounds, thumb_color).corner_radii(px(bar_w * 0.5)),
+                        );
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn render_scroll_fades(&self) -> impl IntoElement {
+        let scroll_handle = self.scroll_handle.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let max_scroll = f32::from(scroll_handle.max_offset().y);
+                if max_scroll <= 0.5 {
+                    return;
+                }
+                let current_scroll =
+                    (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll);
+                let steps = 6;
+                let step_h = SCROLL_FADE_HEIGHT / steps as f32;
+
+                // Top fade when scrolled down
+                if current_scroll > 0.5 {
+                    let strength = (current_scroll / 24.0).clamp(0.0, 1.0);
+                    for i in 0..steps {
+                        let t = 1.0 - (i as f32 / steps as f32);
+                        let alpha = ((t * t * 0.88 * strength) * 255.0).round() as u32;
+                        let strip = Bounds::new(
+                            point(bounds.origin.x, bounds.origin.y + px(i as f32 * step_h)),
+                            size(bounds.size.width, px(step_h + 0.5)),
+                        );
+                        window.paint_quad(fill(strip, rgba((0x070b14 << 8) | alpha)));
+                    }
+                }
+
+                // Bottom fade when more content lies below
+                let remaining = max_scroll - current_scroll;
+                if remaining > 0.5 {
+                    let strength = (remaining / 24.0).clamp(0.0, 1.0);
+                    for i in 0..steps {
+                        let t = (i + 1) as f32 / steps as f32;
+                        let alpha = ((t * t * 0.88 * strength) * 255.0).round() as u32;
+                        let y = bounds.bottom() - px(SCROLL_FADE_HEIGHT) + px(i as f32 * step_h);
+                        let strip = Bounds::new(
+                            point(bounds.origin.x, y),
+                            size(bounds.size.width, px(step_h + 0.5)),
+                        );
+                        window.paint_quad(fill(strip, rgba((0x070b14 << 8) | alpha)));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
 }
 
 impl Render for GhDownloaderApp {
@@ -855,6 +1047,7 @@ impl Render for GhDownloaderApp {
         });
         let is_downloading = matches!(self.download_state, DownloadState::Downloading { .. });
         let is_picking = matches!(self.download_state, DownloadState::PickingPath);
+        let can_download = normalized_url.is_some() && !is_release_tag && !is_picking;
 
         let mirrors_snapshot = self.mirrors.clone();
         let mirror_cards: Vec<_> = mirrors_snapshot
@@ -868,64 +1061,154 @@ impl Render for GhDownloaderApp {
         div()
             .id("root-container")
             .track_focus(&self.focus_handle)
-            .flex()
-            .flex_col()
+            .relative()
             .size_full()
-            .bg(rgb(0x090d16))
+            .overflow_hidden()
+            .bg(rgb(0x070b14))
             .text_color(rgb(0xf1f5f9))
             .font_family("Microsoft YaHei UI")
-            .p(px(20.0))
-            .gap(px(14.0))
-            // Header
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some((start_y, start_scroll)) = this.scrollbar_drag else {
+                    return;
+                };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.scrollbar_drag = None;
+                    cx.notify();
+                    return;
+                }
+                let viewport_h = f32::from(this.scroll_handle.bounds().size.height);
+                let max_scroll = f32::from(this.scroll_handle.max_offset().y);
+                let track_h = (viewport_h - SCROLLBAR_MARGIN * 2.0).max(0.0);
+                if let Some((_, thumb_h)) =
+                    scrollbar_metrics(track_h, viewport_h, max_scroll, start_scroll)
+                {
+                    let travel = (track_h - thumb_h).max(1.0);
+                    let delta_y = f32::from(event.position.y) - start_y;
+                    let next_scroll =
+                        (start_scroll + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll);
+                    this.scroll_handle.set_offset(point(px(0.0), px(-next_scroll)));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    |bounds, _, window, _| {
+                        let steps = 10;
+                        let glow_h = 160.0_f32;
+                        let step_h = glow_h / steps as f32;
+                        for i in 0..steps {
+                            let t = 1.0 - (i as f32 / steps as f32);
+                            let alpha = ((t * t * 0.11) * 255.0).round() as u32;
+                            let strip = Bounds::new(
+                                point(bounds.origin.x, bounds.origin.y + px(i as f32 * step_h)),
+                                size(bounds.size.width, px(step_h + 0.5)),
+                            );
+                            window.paint_quad(fill(strip, rgba((0x1d4ed8 << 8) | alpha)));
+                        }
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(160.0)),
+            )
             .child(
                 div()
+                    .id("main-scroll-area")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .flex()
+                    .flex_col()
+                    .pt(px(20.0))
+                    .pb(px(20.0))
+                    .pl(px(20.0))
+                    .pr(px(24.0))
+                    .gap(px(14.0))
+                    // Header
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
                             .child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0xf8fafc))
-                                    .child("GitHub 下载加速器"),
+                                img(self.app_icon.clone())
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .rounded(px(10.0))
+                                    .flex_shrink_0(),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0x94a3b8))
-                                    .child("多节点并发测速 · 一键选择加速源 · 弹出保存位置高速下载"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(20.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0xf8fafc))
+                                            .child("GitHub 下载加速器"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child("多节点并发测速 · 一键选择加速源 · 弹出保存位置高速下载"),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(999.0))
-                            .bg(rgb(0x13223b))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x0d1526))
                             .border_1()
-                            .border_color(rgb(0x1e3a8a))
-                            .text_size(px(11.5))
-                            .text_color(rgb(0x93c5fd))
+                            .border_color(rgb(0x1e293b))
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x94a3b8))
                             .child("Rust + GPUI"),
                     ),
             )
             // Section 1: Mirrors
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(rgb(0x0f172a))
+                    .bg(rgb(0x0d1424))
                     .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(rgb(0x172236))
                     .child(
                         div()
                             .flex()
@@ -950,12 +1233,14 @@ impl Render for GhDownloaderApp {
                                             .px(px(12.0))
                                             .py(px(6.0))
                                             .rounded(px(7.0))
-                                            .bg(rgb(0x1d4ed8))
+                                            .bg(rgb(0x13223b))
+                                            .border_1()
+                                            .border_color(rgb(0x2563eb))
                                             .text_size(px(12.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(0xffffff))
+                                            .text_color(rgb(0x93c5fd))
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x2563eb)))
+                                            .hover(|s| s.bg(rgb(0x1e3a8a)).text_color(rgb(0xffffff)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
@@ -1062,14 +1347,15 @@ impl Render for GhDownloaderApp {
             // Section 2: URL Input
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(rgb(0x0f172a))
+                    .bg(rgb(0x0d1424))
                     .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(rgb(0x172236))
                     .child(
                         div()
                             .flex()
@@ -1173,16 +1459,32 @@ impl Render for GhDownloaderApp {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(8.0))
-                                    .bg(if is_picking {
-                                        rgb(0x334155)
-                                    } else {
+                                    .bg(if can_download {
                                         rgb(0x2563eb)
+                                    } else {
+                                        rgb(0x1e293b)
+                                    })
+                                    .border_1()
+                                    .border_color(if can_download {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x334155)
                                     })
                                     .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(if can_download {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(0x94a3b8)
+                                    })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .hover(|s| {
+                                        if can_download {
+                                            s.bg(rgb(0x3b82f6))
+                                        } else {
+                                            s.bg(rgb(0x273549))
+                                        }
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -1330,14 +1632,15 @@ impl Render for GhDownloaderApp {
             // Section 3: Progress / Status
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(rgb(0x0f172a))
+                    .bg(rgb(0x0d1424))
                     .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(rgb(0x172236))
                     .child(self.render_download_panel(cx))
                     .when_some(self.toast.clone(), |panel, (msg, is_err)| {
                         panel.child(
@@ -1347,7 +1650,10 @@ impl Render for GhDownloaderApp {
                                 .child(msg),
                         )
                     }),
+            ),
             )
+            .child(self.render_scroll_fades())
+            .child(self.render_scrollbar(cx))
     }
 }
 
