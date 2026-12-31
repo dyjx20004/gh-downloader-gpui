@@ -1,0 +1,78 @@
+name: 构建并发布 Windows 版
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建 Windows x64
+    runs-on: windows-2022
+    env:
+      GPUI_SHADERS_DIR: ${{ github.workspace }}\shaders_cso
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备 Rust 稳定版
+        run: rustup default stable-x86_64-pc-windows-msvc
+
+      - name: 缓存 Rust 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-msvc-release-${{ hashFiles('Cargo.lock', 'shaders_cso/*.cso') }}
+
+      - name: 编译发布版
+        run: cargo build --locked --release
+
+      - name: 嵌入并验证图标和应用清单
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item target/release/gh-downloader-gpui.exe dist/
+          python tools/embed_manifest.py dist/gh-downloader-gpui.exe app.manifest assets/app.ico
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/gh-downloader-gpui.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: 发布到 GitHub Releases
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+
+      - name: 发布 EXE 和 SHA-256 校验文件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          exe=gh-downloader-gpui.exe
+          test -s "$exe"
+          sha256sum "$exe" > "$exe.sha256"
+          tag="windows-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          latest=false
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]; then
+            latest=true
+          fi
+          gh release create "$tag" "$exe" "$exe.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$latest" \
+            --title "Windows x64 · 构建 #$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --notes "下载 $exe 即可运行。对应提交 $GITHUB_SHA 。"

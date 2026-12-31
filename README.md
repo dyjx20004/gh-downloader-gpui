@@ -30,7 +30,9 @@
 
 ## 使用方式
 
-直接前往 [Releases](https://github.com/dyjx20004/gh-downloader-gpui/releases) 下载 `gh-downloader-gpui.exe`，双击即可运行（无需安装运行时或附带 DLL）。
+[下载最新版 Windows x64 EXE](https://github.com/dyjx20004/gh-downloader-gpui/releases/latest/download/gh-downloader-gpui.exe)，双击即可运行。[历史版本和校验文件](https://github.com/dyjx20004/gh-downloader-gpui/releases)可在 Releases 查看。
+
+每次推送到 `main` 后，GitHub Actions 会构建 Windows x64 发布版，嵌入并验证应用清单和图标。构建成功后自动发布 EXE 和 SHA-256 校验文件。一次推送包含多个提交时，以最后一个提交为准。也可在 Actions 中选择「构建并发布 Windows 版」，手动运行 `main` 分支的工作流。
 
 ## 本地编译（Windows `x86_64-pc-windows-gnu`）
 
