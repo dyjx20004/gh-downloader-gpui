@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ui;
+use ui::*;
 mod downloader;
 mod text_input;
 
@@ -99,30 +101,30 @@ impl Focusable for GhDownloaderApp {
 
 impl GhDownloaderApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let url_input = cx.new(|cx| {
-            TextInput::new(
-                "粘贴 GitHub Release / ZIP / Raw 下载地址，例如 https://github.com/...",
-                cx,
-            )
-        });
-        let custom_mirror_input = cx.new(|cx| {
-            TextInput::new(
-                "输入自定义加速前缀 (如 https://hk.gh-proxy.com/) 或代理 (http://127.0.0.1:7890)",
-                cx,
-            )
-        });
+        let url_input = cx.new(|cx| TextInput::new("粘贴 GitHub 文件链接或 Release 页面地址", cx));
+        let custom_mirror_input =
+            cx.new(|cx| TextInput::new("加速域名或代理地址，如 http://127.0.0.1:7890", cx));
 
-        let sub1 = cx.subscribe(&url_input, |this, _, event: &TextInputEvent, cx| match event {
-            TextInputEvent::Changed => {
-                this.toast = None;
-                this.release_assets.clear();
-                this.release_tag.clear();
-                cx.notify();
-            }
-            TextInputEvent::Submitted => {
-                this.start_download_flow(cx);
-            }
-        });
+        let sub1 = cx.subscribe(
+            &url_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    this.toast = None;
+                    if matches!(
+                        this.download_state,
+                        DownloadState::Failed(_) | DownloadState::Cancelled
+                    ) {
+                        this.download_state = DownloadState::Idle;
+                    }
+                    this.release_assets.clear();
+                    this.release_tag.clear();
+                    cx.notify();
+                }
+                TextInputEvent::Submitted => {
+                    this.start_download_flow(cx);
+                }
+            },
+        );
 
         let sub2 = cx.subscribe(
             &custom_mirror_input,
@@ -159,7 +161,9 @@ impl GhDownloaderApp {
     }
 
     fn selected_mirror(&self) -> Option<&MirrorNode> {
-        self.mirrors.iter().find(|m| m.id == self.selected_mirror_id)
+        self.mirrors
+            .iter()
+            .find(|m| m.id == self.selected_mirror_id)
     }
 
     fn fastest_mirror_id(&self) -> Option<usize> {
@@ -216,7 +220,7 @@ impl GhDownloaderApp {
 
     fn test_all_mirrors(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<usize> = self.mirrors.iter().map(|m| m.id).collect();
-        self.toast = Some(("正在并发测速全部加速节点（256 KB 实测）...".into(), false));
+        self.toast = None;
         for id in ids {
             self.test_single_mirror(id, cx);
         }
@@ -255,8 +259,9 @@ impl GhDownloaderApp {
         };
 
         let host = parsed.host_str().unwrap_or("自定义节点").to_string();
-        let is_local_proxy =
-            host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || parsed.port().is_some();
+        let is_local_proxy = host == "127.0.0.1"
+            || host.eq_ignore_ascii_case("localhost")
+            || parsed.port().is_some();
 
         let (name, subtitle, kind) = if is_local_proxy {
             let port_str = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -291,6 +296,7 @@ impl GhDownloaderApp {
     }
 
     fn remove_mirror(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.toast = None;
         self.mirrors.retain(|m| m.id != id);
         if self.selected_mirror_id == id {
             if let Some(first) = self.mirrors.first() {
@@ -321,7 +327,7 @@ impl GhDownloaderApp {
             .unwrap_or(MirrorKind::Direct);
         self.loading_release = true;
         self.release_assets.clear();
-        self.toast = Some(("正在获取 Release 文件列表...".into(), false));
+        self.toast = None;
         cx.notify();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -334,15 +340,17 @@ impl GhDownloaderApp {
             if let Some(res) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     this.loading_release = false;
+                    if this.url_input.read(cx).text() != raw {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok((tag, assets)) => {
                             let count = assets.len();
                             this.release_tag = tag;
                             this.release_assets = assets;
-                            this.toast = Some((
-                                format!("已解析出 {count} 个文件，点击下方文件名即可填入下载"),
-                                false,
-                            ));
+                            this.toast =
+                                Some((format!("{} · 共 {count} 个文件", this.release_tag), false));
                         }
                         Err(e) => {
                             this.toast = Some((e, true));
@@ -374,11 +382,9 @@ impl GhDownloaderApp {
         };
 
         if parse_release_tag_api(&github_url).is_some() {
-            self.toast = Some((
-                "你填的是 Release 网页链接，请先点「解析 Release 文件」选择具体安装包".into(),
-                true,
-            ));
-            cx.notify();
+            if !self.loading_release {
+                self.parse_release_clicked(cx);
+            }
             return;
         }
 
@@ -394,7 +400,7 @@ impl GhDownloaderApp {
             .unwrap_or_else(|| PathBuf::from("."));
 
         self.download_state = DownloadState::PickingPath;
-        self.toast = Some(("请在弹出窗口中选择保存位置...".into(), false));
+        self.toast = None;
         cx.notify();
 
         let prompt_rx = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
@@ -412,7 +418,8 @@ impl GhDownloaderApp {
                 }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.download_state = DownloadState::Failed(format!("打开保存窗口失败: {e}"));
+                        this.download_state =
+                            DownloadState::Failed(format!("打开保存窗口失败: {e}"));
                         cx.notify();
                     });
                     return;
@@ -490,17 +497,17 @@ impl GhDownloaderApp {
                                 bytes,
                                 elapsed_secs,
                             };
-                            this.toast = Some(("下载完成！".into(), false));
+                            this.toast = None;
                         }
                         DownloadEvent::Cancelled => {
                             this.cancel_flag = None;
                             this.download_state = DownloadState::Cancelled;
-                            this.toast = Some(("已取消下载".into(), false));
+                            this.toast = None;
                         }
                         DownloadEvent::Failed(err) => {
                             this.cancel_flag = None;
-                            this.download_state = DownloadState::Failed(err.clone());
-                            this.toast = Some((err, true));
+                            this.download_state = DownloadState::Failed(err);
+                            this.toast = None;
                         }
                     }
                     cx.notify();
@@ -521,188 +528,217 @@ impl GhDownloaderApp {
         }
     }
 
-    fn render_mirror_card(
+    fn mirror_row(
         &self,
-        mirror: &MirrorNode,
-        is_fastest: bool,
-        cx: &mut Context<Self>,
+        m: &MirrorNode,
+        fastest: bool,
+        compact: bool,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let selected = mirror.id == self.selected_mirror_id;
-        let mirror_id = mirror.id;
-        let is_testing = matches!(mirror.status, SpeedStatus::Testing);
-
-        let (badge_text, badge_bg, badge_fg) = match &mirror.status {
-            SpeedStatus::Idle => ("未测速".to_string(), rgb(0x1e293b), rgb(0xcbd5e1)),
-            SpeedStatus::Testing => ("测速中...".to_string(), rgb(0x422006), rgb(0xfbbf24)),
+        let t = *cx.global::<Theme>();
+        let id = m.id;
+        let selected = id == self.selected_mirror_id;
+        let testing = matches!(m.status, SpeedStatus::Testing);
+        let (label, color) = match &m.status {
+            SpeedStatus::Idle => ("未测速".to_string(), t.muted),
+            SpeedStatus::Testing => ("测速中…".into(), t.warning),
+            SpeedStatus::Failed(e) => (format!("不可用 · {e}"), t.negative),
             SpeedStatus::Ok {
                 elapsed_ms,
                 bytes_per_sec,
             } => {
-                let sec = *elapsed_ms as f64 / 1000.0;
-                let prefix = if is_fastest { "★ 最快 · " } else { "" };
-                let label = format!("{prefix}{:.2}s · {}", sec, format_speed(*bytes_per_sec));
-                if is_fastest {
-                    (label, rgb(0x052e16), rgb(0x4ade80))
-                } else if *bytes_per_sec >= 200_000.0 {
-                    (label, rgb(0x083344), rgb(0x38bdf8))
-                } else {
-                    (label, rgb(0x422006), rgb(0xfbbf24))
-                }
+                let prefix = if fastest { "最快 · " } else { "" };
+                (
+                    format!(
+                        "{prefix}{} · {:.2} s",
+                        format_speed(*bytes_per_sec),
+                        *elapsed_ms as f64 / 1000.
+                    ),
+                    if fastest { t.positive } else { t.sub },
+                )
             }
-            SpeedStatus::Failed(reason) => (
-                format!("不可用: {reason}"),
-                rgb(0x450a0a),
-                rgb(0xf87171),
-            ),
         };
-
-        div()
-            .id(("mirror-card", mirror_id))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+        let description = m
+            .subtitle
+            .split_once(" · ")
+            .map_or(m.subtitle.as_str(), |(_, v)| v);
+        let description = if m.custom { &m.subtitle } else { description };
+        row(8.)
             .w_full()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(if selected { rgb(0x13274a) } else { rgb(0x121c30) })
-            .border_1()
-            .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x1d2b44) })
-            .cursor_pointer()
-            .hover(|s| {
-                s.bg(if selected { rgb(0x17315e) } else { rgb(0x18253e) })
-                    .border_color(if selected { rgb(0x60a5fa) } else { rgb(0x334155) })
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.selected_mirror_id = mirror_id;
-                    cx.notify();
-                }),
-            )
+            .min_h(px(56.))
+            .py(px(6.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .when(selected, |r| r.bg(rgb(t.selected)))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .min_w_0()
+                row(12.)
+                    .id(("node", id))
+                    .when(m.custom, |r| r.tooltip(full_text(m.subtitle.clone())))
+                    .tab_index(0)
                     .flex_1()
+                    .min_w_0()
+                    .min_h(px(44.))
+                    .border_1()
+                    .border_color(rgba(0))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|r| r.text_color(rgb(t.link)))
+                    .focus_visible(|r| r.border_color(rgb(t.link)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_mirror_id = id;
+                        this.toast = None;
+                        cx.notify();
+                    }))
                     .child(
-                        // Radio circle
-                        div()
-                            .flex()
-                            .items_center()
+                        row(0.)
+                            .size(px(18.))
+                            .flex_shrink_0()
                             .justify_center()
-                            .w(px(18.0))
-                            .h(px(18.0))
                             .rounded_full()
                             .border_2()
-                            .border_color(if selected { rgb(0x3b82f6) } else { rgb(0x475569) })
-                            .child(if selected {
-                                div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(0x60a5fa))
-                            } else {
-                                div()
+                            .border_color(rgb(if selected { t.link } else { t.muted }))
+                            .when(selected, |r| {
+                                r.child(div().size(px(8.)).rounded_full().bg(rgb(t.link)))
                             }),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .truncate()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf8fafc))
-                                    .child(mirror.name.clone()),
+                                    .child(m.name.clone()),
                             )
                             .child(
+                                meta(compact)
+                                    .truncate()
+                                    .text_color(rgb(t.muted))
+                                    .child(description.to_owned()),
+                            ),
+                    )
+                    .child(
+                        row(6.)
+                            .max_w(relative(0.46))
+                            .min_w_0()
+                            .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(mirror.subtitle.clone()),
+                                    .size(px(8.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
+                            .child(
+                                meta(compact)
+                                    .truncate()
+                                    .text_color(rgb(color))
+                                    .id(("status", id))
+                                    .tooltip(full_text(label.clone()))
+                                    .child(label),
                             ),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
+                t.link_button(("test", id), "测速")
+                    .when(testing, |b| {
+                        b.cursor_default().text_color(rgb(t.muted)).tab_stop(false)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.test_single_mirror(id, cx))),
+            )
+            .when(m.custom, |r| {
+                r.child(
+                    t.link_button(("delete", id), "删除")
+                        .text_color(rgb(t.negative))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_mirror(id, cx))),
+                )
+            })
+    }
+
+    fn nodes(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let fastest = self.fastest_mirror_id();
+        let testing = self
+            .mirrors
+            .iter()
+            .any(|m| matches!(m.status, SpeedStatus::Testing));
+        t.panel()
+            .child(
+                row(8.)
+                    .child(heading("加速节点"))
+                    .child(div().flex_1())
                     .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(999.0))
-                            .bg(badge_bg)
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(badge_fg)
-                            .child(badge_text),
+                        t.button("add", "")
+                            .child(icon(if self.show_add_mirror {
+                                "\u{e711}"
+                            } else {
+                                "\u{e710}"
+                            }))
+                            .child(if self.show_add_mirror {
+                                "收起"
+                            } else {
+                                "添加节点"
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.show_add_mirror = !this.show_add_mirror;
+                                this.toast = None;
+                                if this.show_add_mirror {
+                                    w.focus(&this.custom_mirror_input.focus_handle(cx), cx);
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        div()
-                            .id(("test-btn", mirror_id))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x1e293b))
-                            .border_1()
-                            .border_color(rgb(0x334155))
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xe2e8f0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x334155)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.test_single_mirror(mirror_id, cx);
-                                }),
-                            )
-                            .child(if is_testing { "..." } else { "测速" }),
+                        t.button("fast", "选最快")
+                            .on_click(cx.listener(|this, _, _, cx| this.select_fastest(cx))),
                     )
-                    .when(mirror.custom, |row| {
-                        row.child(
+                    .child(
+                        t.button("probe", "")
+                            .text_color(rgb(t.link))
+                            .child(icon("\u{e9d9}"))
+                            .child(if testing {
+                                "测速中…"
+                            } else {
+                                "全部测速"
+                            })
+                            .when(testing, |b| {
+                                b.cursor_default().tab_stop(false).text_color(rgb(t.muted))
+                            })
+                            .when(!testing, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.test_all_mirrors(cx)))
+                            }),
+                    ),
+            )
+            .when(self.show_add_mirror, |p| {
+                p.child(
+                    row(12.)
+                        .child(
                             div()
-                                .id(("del-btn", mirror_id))
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x2d161b))
-                                .border_1()
-                                .border_color(rgb(0x7f1d1d))
-                                .text_size(px(12.0))
-                                .text_color(rgb(0xfca5a5))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x450a0a)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_mirror(mirror_id, cx);
-                                    }),
-                                )
-                                .child("删"),
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.custom_mirror_input.clone()),
                         )
-                    }),
+                        .child(t.button("confirm", "添加").on_click(
+                            cx.listener(|this, _, _, cx| this.add_custom_mirror_from_text(cx)),
+                        )),
+                )
+            })
+            .child(
+                div().flex().flex_col().gap(px(4.)).children(
+                    self.mirrors
+                        .iter()
+                        .map(|m| self.mirror_row(m, fastest == Some(m.id), compact, cx)),
+                ),
             )
     }
 
-    fn render_download_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_download_panel(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
         match &self.download_state {
-            DownloadState::Idle => div()
-                .text_size(px(12.5))
-                .text_color(rgb(0x94a3b8))
-                .child("点击「下载」后将弹出系统保存位置窗口，支持实时显示进度与下载速度。"),
+            DownloadState::Idle => div(),
             DownloadState::PickingPath => div()
                 .text_size(px(13.0))
-                .text_color(rgb(0x93c5fd))
+                .text_color(rgb(t.link))
                 .child("正在等待选择文件保存位置..."),
             DownloadState::Downloading {
                 dest,
@@ -738,9 +774,9 @@ impl GhDownloaderApp {
                     .w_full()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x0b1220))
+                    .bg(rgb(t.canvas))
                     .border_1()
-                    .border_color(rgb(0x1e3a5f))
+                    .border_color(rgb(t.selected))
                     .child(
                         div()
                             .flex()
@@ -751,14 +787,15 @@ impl GhDownloaderApp {
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(rgb(0xe2e8f0))
+                                    .text_color(rgb(t.ink))
+                                    .truncate()
                                     .child(format!("正在下载：{file_name}")),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0x60a5fa))
+                                    .text_color(rgb(t.link))
                                     .child(pct_text),
                             ),
                     )
@@ -767,14 +804,14 @@ impl GhDownloaderApp {
                             .w_full()
                             .h(px(8.0))
                             .rounded_full()
-                            .bg(rgb(0x1e293b))
+                            .bg(rgb(t.selected))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(ratio as f32))
                                     .rounded_full()
-                                    .bg(rgb(0x3b82f6)),
+                                    .bg(rgb(t.primary)),
                             ),
                     )
                     .child(
@@ -782,8 +819,8 @@ impl GhDownloaderApp {
                             .flex()
                             .flex_row()
                             .justify_between()
-                            .text_size(px(12.0))
-                            .text_color(rgb(0x94a3b8))
+                            .text_size(px(if compact { 12. } else { 13. }))
+                            .text_color(rgb(t.sub))
                             .child(size_text)
                             .child(format!("速度：{speed_text} · 用时 {:.1}s", elapsed_secs)),
                     )
@@ -805,9 +842,9 @@ impl GhDownloaderApp {
                     .w_full()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x052e16))
+                    .bg(rgb(t.canvas))
                     .border_1()
-                    .border_color(rgb(0x166534))
+                    .border_color(rgb(t.selected))
                     .child(
                         div()
                             .flex()
@@ -817,9 +854,9 @@ impl GhDownloaderApp {
                             .flex_1()
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(14.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x4ade80))
+                                    .text_color(rgb(t.positive))
                                     .child(format!(
                                         "下载完成 · {} · 用时 {:.2}s（均速 {}）",
                                         format_bytes(*bytes),
@@ -829,47 +866,36 @@ impl GhDownloaderApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0x86efac))
+                                    .text_size(px(if compact { 12. } else { 13. }))
+                                    .text_color(rgb(t.sub))
+                                    .truncate()
+                                    .id("path")
+                                    .tooltip(full_text(path_display.clone()))
                                     .child(path_display),
                             ),
                     )
                     .child(
-                        div()
-                            .id("reveal-btn")
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x15803d))
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x16a34a)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.reveal_path(&reveal_target);
-                                }),
-                            )
-                            .child("打开所在文件夹"),
+                        t.button("reveal-btn", "打开所在文件夹")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.reveal_path(&reveal_target);
+                            })),
                     )
             }
             DownloadState::Cancelled => div()
                 .p(px(10.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x1e293b))
-                .text_size(px(12.5))
-                .text_color(rgb(0xcbd5e1))
+                .bg(rgb(t.selected))
+                .text_size(px(14.))
+                .text_color(rgb(t.sub))
                 .child("下载已取消，临时文件已自动清理。"),
             DownloadState::Failed(err) => div()
                 .p(px(10.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x450a0a))
+                .bg(rgb(t.canvas))
                 .border_1()
-                .border_color(rgb(0x991b1b))
-                .text_size(px(12.5))
-                .text_color(rgb(0xfca5a5))
+                .border_color(rgb(t.selected))
+                .text_size(px(14.))
+                .text_color(rgb(t.negative))
                 .child(format!("下载失败：{err}")),
         }
     }
@@ -898,8 +924,8 @@ impl GhDownloaderApp {
                     let bounds = this.scroll_handle.bounds();
                     let viewport_h = f32::from(bounds.size.height);
                     let max_scroll = f32::from(this.scroll_handle.max_offset().y);
-                    let current_scroll = (-f32::from(this.scroll_handle.offset().y))
-                        .clamp(0.0, max_scroll.max(0.0));
+                    let current_scroll =
+                        (-f32::from(this.scroll_handle.offset().y)).clamp(0.0, max_scroll.max(0.0));
                     let track_h = (viewport_h - SCROLLBAR_MARGIN * 2.0).max(0.0);
 
                     let Some((thumb_top, thumb_h)) =
@@ -919,7 +945,8 @@ impl GhDownloaderApp {
                         let travel = (track_h - thumb_h).max(1.0);
                         let target_top = (local_y - thumb_h * 0.5).clamp(0.0, travel);
                         let next_scroll = (target_top / travel * max_scroll).clamp(0.0, max_scroll);
-                        this.scroll_handle.set_offset(point(px(0.0), px(-next_scroll)));
+                        this.scroll_handle
+                            .set_offset(point(px(0.0), px(-next_scroll)));
                         next_scroll
                     };
 
@@ -933,8 +960,8 @@ impl GhDownloaderApp {
                     move |bounds, _, window, _| {
                         let viewport_h = f32::from(scroll_handle.bounds().size.height);
                         let max_scroll = f32::from(scroll_handle.max_offset().y);
-                        let current_scroll = (-f32::from(scroll_handle.offset().y))
-                            .clamp(0.0, max_scroll.max(0.0));
+                        let current_scroll =
+                            (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll.max(0.0));
                         let track_h = f32::from(bounds.size.height);
 
                         let Some((thumb_top, thumb_h)) =
@@ -982,7 +1009,7 @@ impl GhDownloaderApp {
             )
     }
 
-    fn render_scroll_fades(&self) -> impl IntoElement {
+    fn render_scroll_fades(&self, theme: Theme) -> impl IntoElement {
         let scroll_handle = self.scroll_handle.clone();
         canvas(
             |_, _, _| (),
@@ -991,8 +1018,7 @@ impl GhDownloaderApp {
                 if max_scroll <= 0.5 {
                     return;
                 }
-                let current_scroll =
-                    (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll);
+                let current_scroll = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll);
                 let steps = 6;
                 let step_h = SCROLL_FADE_HEIGHT / steps as f32;
 
@@ -1006,7 +1032,7 @@ impl GhDownloaderApp {
                             point(bounds.origin.x, bounds.origin.y + px(i as f32 * step_h)),
                             size(bounds.size.width, px(step_h + 0.5)),
                         );
-                        window.paint_quad(fill(strip, rgba((0x070b14 << 8) | alpha)));
+                        window.paint_quad(fill(strip, rgba((theme.canvas << 8) | alpha)));
                     }
                 }
 
@@ -1022,7 +1048,7 @@ impl GhDownloaderApp {
                             point(bounds.origin.x, y),
                             size(bounds.size.width, px(step_h + 0.5)),
                         );
-                        window.paint_quad(fill(strip, rgba((0x070b14 << 8) | alpha)));
+                        window.paint_quad(fill(strip, rgba((theme.canvas << 8) | alpha)));
                     }
                 }
             },
@@ -1033,8 +1059,10 @@ impl GhDownloaderApp {
 }
 
 impl Render for GhDownloaderApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fastest_id = self.fastest_mirror_id();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let compact = window.viewport_size().width <= px(1180.);
+        let gutter = if compact { 24. } else { 36. };
         let raw_url = self.url_input.read(cx).text();
         let normalized_url = normalize_github_url(&raw_url).ok();
         let is_release_tag = normalized_url
@@ -1047,16 +1075,184 @@ impl Render for GhDownloaderApp {
         });
         let is_downloading = matches!(self.download_state, DownloadState::Downloading { .. });
         let is_picking = matches!(self.download_state, DownloadState::PickingPath);
-        let can_download = normalized_url.is_some() && !is_release_tag && !is_picking;
 
-        let mirrors_snapshot = self.mirrors.clone();
-        let mirror_cards: Vec<_> = mirrors_snapshot
-            .iter()
-            .map(|m| {
-                self.render_mirror_card(m, fastest_id == Some(m.id), cx)
-                    .into_any_element()
+        let enabled =
+            normalized_url.is_some() && !is_picking && (!is_release_tag || !self.loading_release);
+        let action = if is_downloading {
+            "取消下载"
+        } else if is_picking {
+            "选择位置…"
+        } else if is_release_tag {
+            if self.loading_release {
+                "解析中…"
+            } else {
+                "解析文件"
+            }
+        } else if matches!(self.download_state, DownloadState::Failed(_)) {
+            "重新下载"
+        } else {
+            "开始下载"
+        };
+        let submit = t
+            .button("submit", "")
+            .min_w(px(122.))
+            .bg(rgb(if is_downloading {
+                t.negative
+            } else {
+                t.primary
+            }))
+            .text_color(rgb(if is_downloading && t.dark() {
+                t.canvas
+            } else {
+                0xffffff
+            }))
+            .hover(|b| {
+                b.opacity(0.9).bg(rgb(if is_downloading {
+                    t.negative
+                } else {
+                    t.primary
+                }))
             })
-            .collect();
+            .when(!is_downloading && !enabled, |b| {
+                b.tab_stop(false)
+                    .cursor_default()
+                    .opacity(0.55)
+                    .hover(|b| b.opacity(0.55))
+            })
+            .when(is_downloading || enabled, |b| {
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    if is_downloading {
+                        this.cancel_download(cx)
+                    } else {
+                        this.start_download_flow(cx)
+                    }
+                }))
+            })
+            .child(icon(if is_downloading {
+                "\u{e711}"
+            } else if is_release_tag {
+                "\u{e8fd}"
+            } else {
+                "\u{e896}"
+            }))
+            .child(action);
+        let header = row(12.)
+            .flex_shrink_0()
+            .child(img(self.app_icon.clone()).size(px(40.)))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(24.))
+                    .line_height(px(32.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("GitHub 下载加速器"),
+            )
+            .child(
+                t.button("theme", "")
+                    .child(icon(if t.dark() { "\u{e706}" } else { "\u{e708}" }))
+                    .child(if t.dark() {
+                        "浅色模式"
+                    } else {
+                        "深色模式"
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.set_global(if t.dark() { LIGHT } else { DARK });
+                        cx.notify();
+                    })),
+            );
+        let mut panel = t
+            .panel()
+            .child(
+                row(4.)
+                    .child(heading("下载地址"))
+                    .child(div().flex_1())
+                    .when(!raw_url.is_empty(), |r| {
+                        r.child(
+                            t.link_button("clear", "清空")
+                                .text_color(rgb(t.sub))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.url_input.update(cx, |i, cx| i.clear(w, cx));
+                                    w.focus(&this.url_input.focus_handle(cx), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        t.link_button("paste", "")
+                            .child(icon("\u{e77f}"))
+                            .child("粘贴")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.url_input.update(cx, |i, cx| i.paste_clipboard(w, cx));
+                                w.focus(&this.url_input.focus_handle(cx), cx);
+                            })),
+                    ),
+            )
+            .child(
+                row(12.)
+                    .child(div().flex_1().min_w_0().child(self.url_input.clone()))
+                    .child(submit),
+            );
+        if !self.release_assets.is_empty() {
+            panel = panel.child(div().flex().flex_col().gap(px(4.)).children(
+                self.release_assets.iter().enumerate().map(|(i, a)| {
+                    let url = a.browser_download_url.clone();
+                    t.link_button(("asset", i), "")
+                        .tooltip(full_text(a.name.clone()))
+                        .justify_between()
+                        .child(div().truncate().child(a.name.clone()))
+                        .child(
+                            meta(compact)
+                                .flex_shrink_0()
+                                .text_color(rgb(t.sub))
+                                .child(format_bytes(a.size)),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.url_input
+                                .update(cx, |i, cx| i.set_text(url.clone(), w, cx));
+                            w.focus(&this.url_input.focus_handle(cx), cx);
+                            this.scroll_handle.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }))
+                }),
+            ));
+        } else if let Some(url) = preview_url.filter(|_| !is_release_tag) {
+            panel = panel.child(
+                row(8.)
+                    .child(meta(compact).text_color(rgb(t.muted)).child("下载链接"))
+                    .child(
+                        meta(compact)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(t.sub))
+                            .id("preview")
+                            .tooltip(full_text(url.clone()))
+                            .child(url.clone()),
+                    )
+                    .child(t.link_button("copy", "复制链接").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            this.toast = Some(("已复制链接".into(), false));
+                            cx.notify();
+                        },
+                    ))),
+            );
+        } else if !raw_url.trim().is_empty() && normalized_url.is_none() && self.toast.is_none() {
+            panel = panel.child(
+                meta(compact)
+                    .text_color(rgb(t.negative))
+                    .child("链接格式无效，请检查地址是否完整。"),
+            );
+        }
+        if !matches!(self.download_state, DownloadState::Idle) {
+            panel = panel.child(self.render_download_panel(compact, cx));
+        }
+        if let Some((msg, error)) = &self.toast {
+            panel = panel.child(
+                meta(compact)
+                    .text_color(rgb(if *error { t.negative } else { t.sub }))
+                    .child(msg.clone()),
+            );
+        }
 
         div()
             .id("root-container")
@@ -1064,8 +1260,28 @@ impl Render for GhDownloaderApp {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x070b14))
-            .text_color(rgb(0xf1f5f9))
+            .bg(rgb(t.canvas))
+            .text_color(rgb(t.ink))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                match e.keystroke.key.as_str() {
+                    "tab" => {
+                        if e.keystroke.modifiers.shift {
+                            w.focus_prev(cx)
+                        } else {
+                            w.focus_next(cx)
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" if this.show_add_mirror => {
+                        this.show_add_mirror = false;
+                        w.focus(&this.url_input.focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
             .font_family("Microsoft YaHei UI")
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 let Some((start_y, start_scroll)) = this.scrollbar_drag else {
@@ -1086,7 +1302,8 @@ impl Render for GhDownloaderApp {
                     let delta_y = f32::from(event.position.y) - start_y;
                     let next_scroll =
                         (start_scroll + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll);
-                    this.scroll_handle.set_offset(point(px(0.0), px(-next_scroll)));
+                    this.scroll_handle
+                        .set_offset(point(px(0.0), px(-next_scroll)));
                     cx.notify();
                 }
             }))
@@ -1107,30 +1324,6 @@ impl Render for GhDownloaderApp {
                 }),
             )
             .child(
-                canvas(
-                    |_, _, _| (),
-                    |bounds, _, window, _| {
-                        let steps = 10;
-                        let glow_h = 160.0_f32;
-                        let step_h = glow_h / steps as f32;
-                        for i in 0..steps {
-                            let t = 1.0 - (i as f32 / steps as f32);
-                            let alpha = ((t * t * 0.11) * 255.0).round() as u32;
-                            let strip = Bounds::new(
-                                point(bounds.origin.x, bounds.origin.y + px(i as f32 * step_h)),
-                                size(bounds.size.width, px(step_h + 0.5)),
-                            );
-                            window.paint_quad(fill(strip, rgba((0x1d4ed8 << 8) | alpha)));
-                        }
-                    },
-                )
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .h(px(160.0)),
-            )
-            .child(
                 div()
                     .id("main-scroll-area")
                     .size_full()
@@ -1138,538 +1331,41 @@ impl Render for GhDownloaderApp {
                     .track_scroll(&self.scroll_handle)
                     .flex()
                     .flex_col()
-                    .pt(px(20.0))
-                    .pb(px(20.0))
-                    .pl(px(20.0))
-                    .pr(px(24.0))
-                    .gap(px(14.0))
-                    // Header
+                    .items_center()
+                    .px(px(gutter))
+                    .py(px(24.))
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(1080.))
                             .flex_shrink_0()
                             .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                img(self.app_icon.clone())
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .rounded(px(10.0))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(20.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0xf8fafc))
-                                            .child("GitHub 下载加速器"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0x94a3b8))
-                                            .child("多节点并发测速 · 一键选择加速源 · 弹出保存位置高速下载"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x0d1526))
-                            .border_1()
-                            .border_color(rgb(0x1e293b))
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x94a3b8))
-                            .child("Rust + GPUI"),
-                    ),
-            )
-            // Section 1: Mirrors
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0x0d1424))
-                    .border_1()
-                    .border_color(rgb(0x172236))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child("1. 选择加速节点"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("test-all-btn")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgb(0x13223b))
-                                            .border_1()
-                                            .border_color(rgb(0x2563eb))
-                                            .text_size(px(12.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(0x93c5fd))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x1e3a8a)).text_color(rgb(0xffffff)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.test_all_mirrors(cx);
-                                                }),
-                                            )
-                                            .child("全部测速"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("pick-fastest-btn")
-                                            .px(px(11.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgb(0x1e293b))
-                                            .border_1()
-                                            .border_color(rgb(0x334155))
-                                            .text_size(px(12.5))
-                                            .text_color(rgb(0xe2e8f0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x334155)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.select_fastest(cx);
-                                                }),
-                                            )
-                                            .child("选最快"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("toggle-add-mirror-btn")
-                                            .px(px(11.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgb(0x1e293b))
-                                            .border_1()
-                                            .border_color(rgb(0x334155))
-                                            .text_size(px(12.5))
-                                            .text_color(rgb(0xe2e8f0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x334155)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.show_add_mirror = !this.show_add_mirror;
-                                                    if this.show_add_mirror {
-                                                        window.focus(
-                                                            &this.custom_mirror_input.focus_handle(cx),
-                                                            cx,
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(if self.show_add_mirror {
-                                                "收起"
-                                            } else {
-                                                "+ 自定义域名"
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .when(self.show_add_mirror, |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(div().flex_1().child(self.custom_mirror_input.clone()))
-                                .child(
-                                    div()
-                                        .id("confirm-add-mirror-btn")
-                                        .px(px(14.0))
-                                        .py(px(9.0))
-                                        .rounded(px(8.0))
-                                        .bg(rgb(0x059669))
-                                        .text_size(px(13.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x10b981)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.add_custom_mirror_from_text(cx);
-                                                this.custom_mirror_input
-                                                    .update(cx, |inp, cx| inp.clear(window, cx));
-                                            }),
-                                        )
-                                        .child("添加"),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
                             .flex_col()
-                            .gap(px(7.0))
-                            .children(mirror_cards),
+                            .gap(px(16.))
+                            .child(header)
+                            .child(panel)
+                            .child(self.nodes(compact, cx)),
                     ),
             )
-            // Section 2: URL Input
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0x0d1424))
-                    .border_1()
-                    .border_color(rgb(0x172236))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child("2. 输入 GitHub 下载地址"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("paste-url-btn")
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(0x1e293b))
-                                            .border_1()
-                                            .border_color(rgb(0x334155))
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0xe2e8f0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x334155)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.url_input.update(cx, |inp, cx| {
-                                                        inp.paste_clipboard(window, cx);
-                                                    });
-                                                }),
-                                            )
-                                            .child("粘贴剪贴板"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("clear-url-btn")
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(0x1e293b))
-                                            .border_1()
-                                            .border_color(rgb(0x334155))
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0x94a3b8))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0x334155)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.url_input
-                                                        .update(cx, |inp, cx| inp.clear(window, cx));
-                                                }),
-                                            )
-                                            .child("清空"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(div().flex_1().child(self.url_input.clone()))
-                            .child(if is_downloading {
-                                div()
-                                    .id("cancel-dl-btn")
-                                    .px(px(18.0))
-                                    .h(px(38.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.0))
-                                    .bg(rgb(0xdc2626))
-                                    .text_size(px(13.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0xef4444)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.cancel_download(cx);
-                                        }),
-                                    )
-                                    .child("取消下载")
-                            } else {
-                                div()
-                                    .id("start-dl-btn")
-                                    .px(px(20.0))
-                                    .h(px(38.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.0))
-                                    .bg(if can_download {
-                                        rgb(0x2563eb)
-                                    } else {
-                                        rgb(0x1e293b)
-                                    })
-                                    .border_1()
-                                    .border_color(if can_download {
-                                        rgb(0x3b82f6)
-                                    } else {
-                                        rgb(0x334155)
-                                    })
-                                    .text_size(px(13.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if can_download {
-                                        rgb(0xffffff)
-                                    } else {
-                                        rgb(0x94a3b8)
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        if can_download {
-                                            s.bg(rgb(0x3b82f6))
-                                        } else {
-                                            s.bg(rgb(0x273549))
-                                        }
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.start_download_flow(cx);
-                                        }),
-                                    )
-                                    .child(if is_picking { "选择位置中..." } else { "下载" })
-                            }),
-                    )
-                    // Release tag auto-helper
-                    .when(is_release_tag, |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(0x172554))
-                                .border_1()
-                                .border_color(rgb(0x1d4ed8))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(0xbfdbfe))
-                                        .child("检测到 Release 标签页链接，可一键解析出里面的安装包直链："),
-                                )
-                                .child(
-                                    div()
-                                        .id("parse-release-btn")
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0x2563eb))
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x3b82f6)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.parse_release_clicked(cx);
-                                            }),
-                                        )
-                                        .child(if self.loading_release {
-                                            "解析中..."
-                                        } else {
-                                            "解析 Release 文件"
-                                        }),
-                                ),
-                        )
-                    })
-                    .when(!self.release_assets.is_empty(), |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(self.release_assets.iter().enumerate().map(|(i, a)| {
-                                    let dl_url = a.browser_download_url.clone();
-                                    let label =
-                                        format!("{} ({})", a.name, format_bytes(a.size));
-                                    div()
-                                        .id(("asset-pill", i))
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0x1e293b))
-                                        .border_1()
-                                        .border_color(rgb(0x334155))
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(0x93c5fd))
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(rgb(0x1d4ed8)).text_color(rgb(0xffffff))
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.url_input.update(cx, |inp, cx| {
-                                                    inp.set_text(dl_url.clone(), window, cx);
-                                                });
-                                                this.release_assets.clear();
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(label)
-                                })),
-                        )
-                    })
-                    // Preview accelerated URL
-                    .when_some(preview_url, |panel, final_url| {
-                        let copy_url = final_url.clone();
-                        panel.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x0b1220))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(0x64748b))
-                                        .child(format!("加速地址：{final_url}")),
-                                )
-                                .child(
-                                    div()
-                                        .id("copy-preview-btn")
-                                        .flex_shrink_0()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(rgb(0x1e293b))
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(0xcbd5e1))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x334155)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_url.clone(),
-                                                ));
-                                                this.toast =
-                                                    Some(("已复制加速下载链接".into(), false));
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("复制"),
-                                ),
-                        )
-                    }),
-            )
-            // Section 3: Progress / Status
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0x0d1424))
-                    .border_1()
-                    .border_color(rgb(0x172236))
-                    .child(self.render_download_panel(cx))
-                    .when_some(self.toast.clone(), |panel, (msg, is_err)| {
-                        panel.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(if is_err { rgb(0xf87171) } else { rgb(0x93c5fd) })
-                                .child(msg),
-                        )
-                    }),
-            ),
-            )
-            .child(self.render_scroll_fades())
+            .child(self.render_scroll_fades(t))
             .child(self.render_scrollbar(cx))
     }
 }
 
 fn main() {
-    let platform = Rc::new(
-        WindowsPlatform::new(false).expect("failed to initialize GPUI WindowsPlatform"),
-    );
+    let platform =
+        Rc::new(WindowsPlatform::new(false).expect("failed to initialize GPUI WindowsPlatform"));
 
     gpui::Application::with_platform(platform).run(move |cx: &mut App| {
+        cx.set_global(DARK);
         bind_text_input_keys(cx);
 
         let bounds = Bounds::centered(None, size(px(880.0), px(760.0)), cx);
         let options = WindowOptions {
+            window_min_size: Some(size(px(660.), px(460.))),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("GitHub 下载加速器 (Rust + GPUI)")),
+                title: Some(SharedString::from("GitHub 下载加速器")),
                 ..Default::default()
             }),
             ..Default::default()

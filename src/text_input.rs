@@ -4,8 +4,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -556,7 +556,10 @@ impl Element for TextElement {
 
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
-            (input.placeholder.clone(), rgb(0x8aa0bc).into())
+            (
+                input.placeholder.clone(),
+                rgb(cx.global::<crate::ui::Theme>().muted).into(),
+            )
         } else {
             (content, style.color)
         };
@@ -632,9 +635,12 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_x - scroll_x, bounds.top() + px(2.0)),
-                        size(px(1.8), (bounds.bottom() - bounds.top() - px(4.0)).max(px(10.0))),
+                        size(
+                            px(1.8),
+                            (bounds.bottom() - bounds.top() - px(4.0)).max(px(10.0)),
+                        ),
                     ),
-                    rgb(0x60a5fa),
+                    rgb(cx.global::<crate::ui::Theme>().link),
                 )),
             )
         } else {
@@ -709,24 +715,27 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<crate::ui::Theme>();
         let focused = self.focus_handle.is_focused(window);
         div()
             .flex()
             .items_center()
             .w_full()
-            .h(px(38.0))
+            .h(px(40.))
             .px(px(12.0))
-            .rounded(px(8.0))
-            .bg(rgb(0x0b1220))
+            .rounded(px(10.))
+            .bg(rgb(t.canvas))
             .border_1()
-            .border_color(if focused { rgb(0x3b82f6) } else { rgb(0x243044) })
+            .border_color(if focused { rgb(t.link) } else { rgba(t.line) })
             .overflow_hidden()
             .key_context("GhTextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
-            .text_color(rgb(0xf1f5f9))
-            .text_size(px(13.5))
-            .line_height(px(22.0))
+            .text_color(rgb(t.ink))
+            .tab_index(0)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_size(px(14.))
+            .line_height(px(20.))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
