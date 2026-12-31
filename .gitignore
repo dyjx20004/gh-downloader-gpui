@@ -4,5 +4,6 @@ tools/llvm-dlltool.exe
 stderr.txt
 stdout.txt
 *.part
+*.ghdl.map
 .DS_Store
 Thumbs.db

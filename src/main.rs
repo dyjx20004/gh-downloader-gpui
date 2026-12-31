@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 
 mod ui;
 use ui::*;
@@ -8,7 +8,7 @@ mod text_input;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
@@ -40,7 +40,13 @@ enum DownloadState {
     Finished {
         dest: PathBuf,
         bytes: u64,
+        resumed: u64,
+        sha256: String,
         elapsed_secs: f64,
+    },
+    Paused {
+        url: String,
+        dest: PathBuf,
     },
     Cancelled,
     Failed(String),
@@ -81,11 +87,13 @@ struct GhDownloaderApp {
     mirrors: Vec<MirrorNode>,
     selected_mirror_id: usize,
     next_mirror_id: usize,
+    parallelism: usize,
+    probe_generation: u64,
     url_input: Entity<TextInput>,
     custom_mirror_input: Entity<TextInput>,
     show_add_mirror: bool,
     download_state: DownloadState,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    cancel_flag: Option<Arc<AtomicU8>>,
     toast: Option<(String, bool)>, // (message, is_error)
     release_assets: Vec<ReleaseAsset>,
     release_tag: String,
@@ -101,7 +109,8 @@ impl Focusable for GhDownloaderApp {
 
 impl GhDownloaderApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let url_input = cx.new(|cx| TextInput::new("粘贴 GitHub 文件链接或 Release 页面地址", cx));
+        let url_input =
+            cx.new(|cx| TextInput::new("粘贴 GitHub Release 或其他 HTTP / HTTPS 文件直链", cx));
         let custom_mirror_input =
             cx.new(|cx| TextInput::new("加速域名或代理地址，如 http://127.0.0.1:7890", cx));
 
@@ -112,12 +121,25 @@ impl GhDownloaderApp {
                     this.toast = None;
                     if matches!(
                         this.download_state,
-                        DownloadState::Failed(_) | DownloadState::Cancelled
+                        DownloadState::Failed(_)
+                            | DownloadState::Cancelled
+                            | DownloadState::Paused { .. }
                     ) {
                         this.download_state = DownloadState::Idle;
                     }
                     this.release_assets.clear();
                     this.release_tag.clear();
+                    this.probe_generation += 1;
+                    for m in &mut this.mirrors {
+                        m.status = SpeedStatus::Idle;
+                    }
+                    if this.direct_only(cx)
+                        && this
+                            .selected_mirror()
+                            .is_some_and(|m| matches!(m.kind, MirrorKind::Prefix(_)))
+                    {
+                        this.selected_mirror_id = 5;
+                    }
                     cx.notify();
                 }
                 TextInputEvent::Submitted => {
@@ -147,6 +169,8 @@ impl GhDownloaderApp {
             mirrors,
             selected_mirror_id: 1,
             next_mirror_id,
+            parallelism: 0,
+            probe_generation: 0,
             url_input,
             custom_mirror_input,
             show_add_mirror: false,
@@ -158,6 +182,11 @@ impl GhDownloaderApp {
             loading_release: false,
             _subscriptions: vec![sub1, sub2],
         }
+    }
+
+    fn direct_only(&self, cx: &App) -> bool {
+        normalize_github_url(&self.url_input.read(cx).text())
+            .is_ok_and(|u| !downloader::github_host(&u))
     }
 
     fn selected_mirror(&self) -> Option<&MirrorNode> {
@@ -196,6 +225,7 @@ impl GhDownloaderApp {
         }
         mirror.status = SpeedStatus::Testing;
         let kind = mirror.kind.clone();
+        let generation = self.probe_generation;
         let probe_url = self.probe_target_url(cx);
         cx.notify();
 
@@ -208,6 +238,9 @@ impl GhDownloaderApp {
         cx.spawn(async move |this, cx| {
             if let Some(status) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.probe_generation != generation {
+                        return;
+                    }
                     if let Some(m) = this.mirrors.iter_mut().find(|m| m.id == mirror_id) {
                         m.status = status;
                     }
@@ -219,8 +252,14 @@ impl GhDownloaderApp {
     }
 
     fn test_all_mirrors(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<usize> = self.mirrors.iter().map(|m| m.id).collect();
-        self.toast = None;
+        let direct_only = self.direct_only(cx);
+        let ids: Vec<usize> = self
+            .mirrors
+            .iter()
+            .filter(|m| !direct_only || !matches!(m.kind, MirrorKind::Prefix(_)))
+            .map(|m| m.id)
+            .collect();
+        self.toast = Some(("正在测速可用节点（每个最多 256 KB）...".into(), false));
         for id in ids {
             self.test_single_mirror(id, cx);
         }
@@ -279,6 +318,14 @@ impl GhDownloaderApp {
             )
         };
 
+        if self.direct_only(cx) && matches!(kind, MirrorKind::Prefix(_)) {
+            self.toast = Some((
+                "当前为非 GitHub 直链，请选择直连或添加 HTTP 代理".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         let id = self.next_mirror_id;
         self.next_mirror_id += 1;
         self.mirrors.push(MirrorNode {
@@ -299,9 +346,7 @@ impl GhDownloaderApp {
         self.toast = None;
         self.mirrors.retain(|m| m.id != id);
         if self.selected_mirror_id == id {
-            if let Some(first) = self.mirrors.first() {
-                self.selected_mirror_id = first.id;
-            }
+            self.selected_mirror_id = 5;
         }
         cx.notify();
     }
@@ -394,8 +439,21 @@ impl GhDownloaderApp {
             return;
         };
 
-        let suggested_name = infer_filename(&github_url);
-        let default_dir = dirs::download_dir()
+        let parallelism = self.parallelism;
+        let resume = match &self.download_state {
+            DownloadState::Paused { url, dest } if url == &github_url => Some(dest.clone()),
+            _ => None,
+        };
+        let suggested_name = resume
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| infer_filename(&github_url));
+        let default_dir = resume
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or_else(dirs::download_dir)
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
 
@@ -433,7 +491,7 @@ impl GhDownloaderApp {
                 }
             };
 
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = Arc::new(AtomicU8::new(0));
             let cancel_clone = cancel.clone();
             let dest_for_state = chosen.clone();
             let mirror_name = mirror.name.clone();
@@ -453,9 +511,10 @@ impl GhDownloaderApp {
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             runtime().spawn(download_file(
-                github_url,
+                github_url.clone(),
                 mirror.kind,
-                chosen,
+                chosen.clone(),
+                parallelism,
                 cancel_clone,
                 tx,
             ));
@@ -464,11 +523,21 @@ impl GhDownloaderApp {
                 let done = matches!(
                     ev,
                     DownloadEvent::Finished { .. }
+                        | DownloadEvent::Paused
                         | DownloadEvent::Cancelled
                         | DownloadEvent::Failed(_)
                 );
                 let _ = this.update(cx, |this, cx| {
                     match ev {
+                        DownloadEvent::Status(msg) => this.toast = Some((msg, false)),
+                        DownloadEvent::Paused => {
+                            this.cancel_flag = None;
+                            this.download_state = DownloadState::Paused {
+                                url: github_url.clone(),
+                                dest: chosen.clone(),
+                            };
+                            this.toast = None;
+                        }
                         DownloadEvent::Progress {
                             downloaded,
                             total,
@@ -489,12 +558,16 @@ impl GhDownloaderApp {
                         DownloadEvent::Finished {
                             path,
                             bytes,
+                            resumed,
+                            sha256,
                             elapsed_secs,
                         } => {
                             this.cancel_flag = None;
                             this.download_state = DownloadState::Finished {
                                 dest: path,
                                 bytes,
+                                resumed,
+                                sha256,
                                 elapsed_secs,
                             };
                             this.toast = None;
@@ -522,7 +595,7 @@ impl GhDownloaderApp {
 
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = &self.cancel_flag {
-            flag.store(true, Ordering::Relaxed);
+            flag.store(downloader::CANCEL, Ordering::Relaxed);
             self.toast = Some(("正在取消下载...".into(), false));
             cx.notify();
         }
@@ -657,6 +730,7 @@ impl GhDownloaderApp {
 
     fn nodes(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
+        let direct_only = self.direct_only(cx);
         let fastest = self.fastest_mirror_id();
         let testing = self
             .mirrors
@@ -665,7 +739,11 @@ impl GhDownloaderApp {
         t.panel()
             .child(
                 row(8.)
-                    .child(heading("加速节点"))
+                    .child(heading(if direct_only {
+                        "直连与代理"
+                    } else {
+                        "加速节点"
+                    }))
                     .child(div().flex_1())
                     .child(
                         t.button("add", "")
@@ -727,6 +805,7 @@ impl GhDownloaderApp {
                 div().flex().flex_col().gap(px(4.)).children(
                     self.mirrors
                         .iter()
+                        .filter(|m| !direct_only || !matches!(m.kind, MirrorKind::Prefix(_)))
                         .map(|m| self.mirror_row(m, fastest == Some(m.id), compact, cx)),
                 ),
             )
@@ -828,9 +907,11 @@ impl GhDownloaderApp {
             DownloadState::Finished {
                 dest,
                 bytes,
+                resumed,
+                sha256,
                 elapsed_secs,
             } => {
-                let avg = *bytes as f64 / elapsed_secs.max(0.001);
+                let avg = bytes.saturating_sub(*resumed) as f64 / elapsed_secs.max(0.001);
                 let path_display = dest.display().to_string();
                 let reveal_target = dest.clone();
                 div()
@@ -872,6 +953,19 @@ impl GhDownloaderApp {
                                     .id("path")
                                     .tooltip(full_text(path_display.clone()))
                                     .child(path_display),
+                            )
+                            .child(
+                                div().id("copy-hash").text_size(px(11.5)).text_color(rgb(t.positive))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener({
+                                        let value = sha256.clone();
+                                        move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                            this.toast = Some(("已复制完整 SHA-256".into(), false));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("SHA-256  {}…{}  ·  点击复制", &sha256[..16], &sha256[56..])),
                             ),
                     )
                     .child(
@@ -881,6 +975,10 @@ impl GhDownloaderApp {
                             })),
                     )
             }
+            DownloadState::Paused { .. } => div()
+                .text_size(px(13.0))
+                .text_color(rgb(t.link))
+                .child("已暂停。点击「继续」并选择原保存位置，可续传已校验的分片。单连接下载会从头开始。"),
             DownloadState::Cancelled => div()
                 .p(px(10.0))
                 .rounded(px(8.0))
@@ -1090,6 +1188,8 @@ impl Render for GhDownloaderApp {
             }
         } else if matches!(self.download_state, DownloadState::Failed(_)) {
             "重新下载"
+        } else if matches!(self.download_state, DownloadState::Paused { .. }) {
+            "继续下载"
         } else {
             "开始下载"
         };
@@ -1189,7 +1289,48 @@ impl Render for GhDownloaderApp {
             .child(
                 row(12.)
                     .child(div().flex_1().min_w_0().child(self.url_input.clone()))
+                    .when(is_downloading, |r| {
+                        r.child(t.button("pause-btn", "暂停").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(flag) = &this.cancel_flag {
+                                    flag.store(downloader::PAUSE, Ordering::Relaxed);
+                                    this.toast = Some(("正在暂停…".into(), false));
+                                    cx.notify();
+                                }
+                            },
+                        )))
+                    })
                     .child(submit),
+            )
+            .child(
+                row(6.)
+                    .flex_wrap()
+                    .child(meta(compact).text_color(rgb(t.sub)).child("并发连接"))
+                    .children([0usize, 1, 6, 8, 16, 32].into_iter().map(|n| {
+                        let label = match n {
+                            0 => "自动".to_string(),
+                            1 => "单连接".to_string(),
+                            _ => format!("{n} 路"),
+                        };
+                        t.button(("workers", n), "")
+                            .h(px(32.))
+                            .px(px(9.))
+                            .when(self.parallelism == n, |b| {
+                                b.bg(rgb(t.selected))
+                                    .border_color(rgb(t.link))
+                                    .text_color(rgb(t.link))
+                            })
+                            .when(is_downloading || is_picking, |b| {
+                                b.tab_stop(false).cursor_default().opacity(0.7)
+                            })
+                            .when(!is_downloading && !is_picking, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.parallelism = n;
+                                    cx.notify();
+                                }))
+                            })
+                            .child(label)
+                    })),
             );
         if !self.release_assets.is_empty() {
             panel = panel.child(div().flex().flex_col().gap(px(4.)).children(

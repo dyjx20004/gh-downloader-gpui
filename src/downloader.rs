@@ -1,12 +1,12 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::header::RANGE;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
+mod transfer;
+pub use transfer::{download_file, PAUSE, CANCEL};
 use url::Url;
 
 pub const DEFAULT_PROBE_URL: &str = "https://github.com/earthonion/GarlicTransfer/releases/download/v0.4.32/GarlicTransfer-Setup-0.4.32-x64.exe";
@@ -89,7 +89,7 @@ impl MirrorNode {
             },
             Self {
                 id: 5,
-                name: "直连 GitHub".into(),
+                name: "直连源站".into(),
                 subtitle: "不使用代理与镜像前缀".into(),
                 kind: MirrorKind::Direct,
                 status: SpeedStatus::Idle,
@@ -114,6 +114,8 @@ struct ReleaseResp {
 
 #[derive(Clone, Debug)]
 pub enum DownloadEvent {
+    Status(String),
+    Paused,
     Progress {
         downloaded: u64,
         total: Option<u64>,
@@ -123,6 +125,8 @@ pub enum DownloadEvent {
     Finished {
         path: PathBuf,
         bytes: u64,
+        resumed: u64,
+        sha256: String,
         elapsed_secs: f64,
     },
     Cancelled,
@@ -132,7 +136,7 @@ pub enum DownloadEvent {
 pub fn normalize_github_url(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("请输入 GitHub 下载地址".into());
+        return Err("请输入下载地址".into());
     }
 
     // If user pasted an already-proxied URL like https://cdn.gh-proxy.com/https://github.com/...
@@ -173,10 +177,25 @@ pub fn ensure_trailing_slash(prefix: &str) -> String {
     }
 }
 
+pub fn github_host(input: &str) -> bool {
+    Url::parse(input).ok().is_some_and(|u| {
+        let host = u.host_str().unwrap_or_default();
+        host == "github.com" || host == "api.github.com"
+            || host == "codeload.github.com" || host.ends_with(".githubusercontent.com")
+    })
+}
+
+pub fn html_instead_of_file(response: &reqwest::Response, url: &str) -> bool {
+    let html = response.headers().get("content-type").and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("text/html"));
+    let name = infer_filename(url).to_ascii_lowercase();
+    html && !name.ends_with(".html") && !name.ends_with(".htm")
+}
+
 pub fn build_request_url(github_url: &str, kind: &MirrorKind) -> String {
     match kind {
-        MirrorKind::Prefix(prefix) => format!("{}{}", ensure_trailing_slash(prefix), github_url),
-        MirrorKind::HttpProxy(_) | MirrorKind::Direct => github_url.to_string(),
+        MirrorKind::Prefix(prefix) if github_host(github_url) => format!("{}{}", ensure_trailing_slash(prefix), github_url),
+        _ => github_url.to_string(),
     }
 }
 
@@ -194,7 +213,7 @@ pub fn parse_release_tag_api(github_url: &str) -> Option<String> {
         ));
     }
     // /owner/repo/releases/latest
-    if segs.len() >= 4 && segs[2] == "releases" && segs[3] == "latest" {
+    if segs.len() >= 4 && segs[2] == "releases" && segs[3] == "latest" && segs[4..].iter().all(|s| s.is_empty()) {
         return Some(format!(
             "https://api.github.com/repos/{}/{}/releases/latest",
             segs[0], segs[1]
@@ -252,6 +271,8 @@ fn sanitize_filename(name: &str) -> String {
 fn build_client(kind: &MirrorKind, timeout: Option<Duration>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent("gh-downloader-gpui/0.1")
+        .no_gzip()
+        .read_timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10));
 
     if let Some(t) = timeout {
@@ -272,6 +293,9 @@ fn build_client(kind: &MirrorKind, timeout: Option<Duration>) -> Result<reqwest:
 }
 
 pub async fn speed_test_mirror(kind: MirrorKind, target_github_url: String) -> SpeedStatus {
+    if matches!(kind, MirrorKind::Prefix(_)) && !github_host(&target_github_url) {
+        return SpeedStatus::Failed("仅支持 GitHub".into());
+    }
     let probe_url = build_request_url(&target_github_url, &kind);
     let client = match build_client(&kind, Some(Duration::from_secs(9))) {
         Ok(c) => c,
@@ -303,6 +327,9 @@ pub async fn speed_test_mirror(kind: MirrorKind, target_github_url: String) -> S
         return SpeedStatus::Failed(format!("HTTP {}", status.as_u16()));
     }
 
+    if html_instead_of_file(&resp, &target_github_url) {
+        return SpeedStatus::Failed("返回了网页".into());
+    }
     let mut total = 0usize;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -322,6 +349,7 @@ pub async fn speed_test_mirror(kind: MirrorKind, target_github_url: String) -> S
         }
     }
 
+    if total == 0 { return SpeedStatus::Failed("空响应".into()); }
     let elapsed = start.elapsed();
     let secs = elapsed.as_secs_f64().max(0.001);
     let bps = total as f64 / secs;
@@ -363,139 +391,6 @@ pub async fn fetch_release_assets(
         .map_err(|e| format!("解析 Release 数据失败: {e}"))?;
 
     Ok((data.tag_name.unwrap_or_default(), data.assets))
-}
-
-pub async fn download_file(
-    github_url: String,
-    kind: MirrorKind,
-    dest_path: PathBuf,
-    cancel: Arc<AtomicBool>,
-    tx: tokio::sync::mpsc::UnboundedSender<DownloadEvent>,
-) {
-    let req_url = build_request_url(&github_url, &kind);
-    let client = match build_client(&kind, None) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send(DownloadEvent::Failed(e));
-            return;
-        }
-    };
-
-    let start = Instant::now();
-    let resp = match client.get(&req_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tx.send(DownloadEvent::Failed(format!("请求失败: {e}")));
-            return;
-        }
-    };
-
-    if !resp.status().is_success() {
-        let _ = tx.send(DownloadEvent::Failed(format!(
-            "服务器返回 HTTP {}",
-            resp.status().as_u16()
-        )));
-        return;
-    }
-
-    let total = resp.content_length();
-    let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
-    let mut file = match tokio::fs::File::create(&part_path).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tx.send(DownloadEvent::Failed(format!("无法创建文件: {e}")));
-            return;
-        }
-    };
-
-    let mut downloaded: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    let mut last_emit = Instant::now();
-    let mut window_bytes: u64 = 0;
-    let mut window_start = Instant::now();
-
-    let _ = tx.send(DownloadEvent::Progress {
-        downloaded: 0,
-        total,
-        speed_bps: 0.0,
-        elapsed_secs: 0.0,
-    });
-
-    while let Some(item) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tx.send(DownloadEvent::Cancelled);
-            return;
-        }
-
-        let chunk = match item {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                let _ = tx.send(DownloadEvent::Failed(format!("下载中断: {e}")));
-                return;
-            }
-        };
-
-        if let Err(e) = file.write_all(&chunk).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tx.send(DownloadEvent::Failed(format!("写入磁盘失败: {e}")));
-            return;
-        }
-
-        let len = chunk.len() as u64;
-        downloaded += len;
-        window_bytes += len;
-
-        if last_emit.elapsed() >= Duration::from_millis(80) {
-            let w_secs = window_start.elapsed().as_secs_f64().max(0.001);
-            let inst_speed = window_bytes as f64 / w_secs;
-            if window_start.elapsed() >= Duration::from_millis(800) {
-                window_bytes = 0;
-                window_start = Instant::now();
-            }
-            let _ = tx.send(DownloadEvent::Progress {
-                downloaded,
-                total,
-                speed_bps: inst_speed,
-                elapsed_secs: start.elapsed().as_secs_f64(),
-            });
-            last_emit = Instant::now();
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tx.send(DownloadEvent::Cancelled);
-        return;
-    }
-
-    if let Err(e) = file.flush().await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let _ = tx.send(DownloadEvent::Failed(format!("刷盘失败: {e}")));
-        return;
-    }
-    drop(file);
-
-    // Replace existing destination file if user confirmed overwrite in dialog
-    if dest_path.exists() {
-        let _ = tokio::fs::remove_file(&dest_path).await;
-    }
-    if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
-        let _ = tx.send(DownloadEvent::Failed(format!("保存文件失败: {e}")));
-        return;
-    }
-
-    let _ = tx.send(DownloadEvent::Finished {
-        path: dest_path,
-        bytes: downloaded,
-        elapsed_secs: start.elapsed().as_secs_f64(),
-    });
 }
 
 pub fn format_bytes(bytes: u64) -> String {
